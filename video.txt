@@ -1,0 +1,29 @@
+hey so here's my PDR for the project
+
+so what i'm building is basically an ai pipeline that takes one prompt like "make a 2 min nike ad" and outputs a full 2-3 minute video automatically..
+
+here's how it works
+user types a prompt then gemini's gonna break it into like some 10-12 secens ig scene descriptions then veo generates an 8 second clip for each scene and then remotion stitches all the clips together with transitions and text overlays and then that's all final .mp4 is ready
+
+tech i'm gonna use for this
+gemini api for breaking the prompt into scenes, it's the best at structured text output and we already have the key
+veo it's a good ai video model that's enough for this and runs on google's infra same as gemini so it'd be easier
+remotion it's basically like yk react for videos so it is going to combine all the clips and arrange them kibnda
+
+what i need from your side 
+ gemini api key
+ veo api access 
+
+
+
+what gonna be the final result.. 
+
+a working web UI where you type a prompt, it processes everything automatically and gives you a downloadable .mp4 video of 2-3 minutes
+
+timeline 
+phase 1 (setup + api connections) 1 day
+phase 2 (core pipeline working) 2 days
+phase 3 (UI + polish + testing) 2 days
+total will be something like around 4-5 days ig 
+
+so yea lemme know how's it
