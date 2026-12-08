@@ -1,125 +1,149 @@
-import { useState, useRef, useCallback } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { DEFAULT_RENDER_SETTINGS, isRenderSettings } from '../../../shared/constants.js';
 
-/**
- * Custom hook to manage the pipeline lifecycle via SSE.
- * Returns state and controls for the prompt-to-video flow.
- */
+const STORAGE_KEY = 'clipfuse.workspace.v1';
+const EMPTY_WORKSPACE = { draft: '', jobs: [], settings: { ...DEFAULT_RENDER_SETTINGS, targetDuration: 150 } };
+
+function readWorkspace() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+    if (typeof saved?.draft === 'string' && Array.isArray(saved.jobs)) {
+      return { ...saved, settings: isRenderSettings(saved.settings) ? saved.settings : DEFAULT_RENDER_SETTINGS };
+    }
+  } catch {
+    // A blocked storage origin can still use the studio in memory.
+  }
+  return EMPTY_WORKSPACE;
+}
+
 export function usePipeline() {
-  const [state, setState] = useState({
-    phase: 'input', // input | processing | complete | error
-    jobId: null,
-    stage: 'idle',
-    progress: 0,
-    message: '',
-    scenes: [],
-    currentScene: 0,
-    totalScenes: 0,
-    error: null,
-  });
+  const [workspace, setWorkspace] = useState(readWorkspace);
+  const [isSubmitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState(null);
+  const [connectionMessage, setConnectionMessage] = useState('');
+  const submission = useRef(false);
+  const activeJob = workspace.jobs.find((job) => job.status === 'running');
+  const activeId = activeJob?.id;
 
-  const eventSourceRef = useRef(null);
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(workspace));
+    } catch {
+      // Keep the current workspace usable if local storage is unavailable.
+    }
+  }, [workspace]);
 
-  const startPipeline = useCallback(async (prompt) => {
-    // Reset state
-    setState({
-      phase: 'processing',
-      jobId: null,
-      stage: 'idle',
-      progress: 0,
-      message: 'Submitting prompt...',
-      scenes: [],
-      currentScene: 0,
-      totalScenes: 0,
-      error: null,
-    });
+  useEffect(() => {
+    if (!activeId) return;
+
+    const updateJob = (updates) => {
+      setWorkspace((current) => ({
+        ...current,
+        jobs: current.jobs.map((job) => job.id === activeId ? { ...job, ...updates } : job),
+      }));
+    };
+
+    const events = new EventSource(`/api/status/${encodeURIComponent(activeId)}`);
+    events.onopen = () => setConnectionMessage('');
+    events.onmessage = (event) => {
+      let data;
+      try {
+        data = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      const finished = data.status === 'completed' || data.status === 'failed';
+      updateJob({
+        status: finished ? data.status : 'running',
+        stage: data.stage,
+        progress: data.progress,
+        message: data.message,
+        scenes: data.scenes,
+        error: data.error,
+      });
+      if (finished) events.close();
+    };
+    events.onerror = () => {
+      if (events.readyState === EventSource.CLOSED) {
+        updateJob({
+          status: 'failed',
+          error: 'The server could not find this render. You can start again from its brief.',
+        });
+        setConnectionMessage('');
+      } else {
+        setConnectionMessage('Reconnecting to the render…');
+      }
+    };
+    return () => events.close();
+  }, [activeId]);
+
+  function setDraft(draft) {
+    setSubmitError(null);
+    setWorkspace((current) => ({ ...current, draft }));
+  }
+
+  function setSettings(settings) {
+    setSubmitError(null);
+    setWorkspace((current) => ({ ...current, settings }));
+  }
+
+  async function generate() {
+    const prompt = workspace.draft.trim();
+    const { settings } = workspace;
+    if (!prompt || submission.current || activeId) return;
+    submission.current = true;
+    setSubmitting(true);
+    setSubmitError(null);
+    setConnectionMessage('');
 
     try {
-      // Submit prompt
-      const res = await fetch('/api/generate', {
+      const response = await fetch('/api/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt }),
+        body: JSON.stringify({ prompt, settings }),
       });
-
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to start pipeline');
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.jobId) {
+        setSubmitError({
+          message: data?.error || 'Could not start the render. Try again in a moment.',
+          needsProviders: data?.code === 'PROVIDERS_NOT_CONFIGURED',
+        });
+        return;
       }
 
-      const { jobId } = await res.json();
-      setState((prev) => ({ ...prev, jobId }));
-
-      // Open SSE connection
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-      }
-
-      const es = new EventSource(`/api/status/${jobId}`);
-      eventSourceRef.current = es;
-
-      es.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-
-          setState((prev) => ({
-            ...prev,
-            stage: data.stage || prev.stage,
-            progress: data.progress ?? prev.progress,
-            message: data.message || prev.message,
-            scenes: data.scenes || prev.scenes,
-            currentScene: data.currentScene || prev.currentScene,
-            totalScenes: data.totalScenes || prev.totalScenes,
-            error: data.error || null,
-            phase:
-              data.status === 'completed' ? 'complete' :
-              data.status === 'failed' ? 'error' :
-              'processing',
-          }));
-
-          // Close on terminal states
-          if (data.status === 'completed' || data.status === 'failed') {
-            es.close();
-          }
-        } catch (e) {
-          console.error('SSE parse error:', e);
-        }
-      };
-
-      es.onerror = () => {
-        // EventSource will auto-reconnect, but if it keeps failing:
-        setState((prev) => ({
-          ...prev,
-          phase: 'error',
-          error: 'Lost connection to server. Check if the server is running.',
-        }));
-        es.close();
-      };
-    } catch (err) {
-      setState((prev) => ({
-        ...prev,
-        phase: 'error',
-        error: err.message,
+      setWorkspace((current) => ({
+        ...current,
+        jobs: [{
+          id: data.jobId,
+          prompt,
+          settings,
+          status: 'running',
+          stage: 'decomposing',
+          progress: 0,
+          message: 'Planning your scenes…',
+          scenes: [],
+          createdAt: new Date().toISOString(),
+        }, ...current.jobs],
       }));
+    } catch {
+      setSubmitError({ message: 'Could not connect to the server. Your brief is saved.' });
+    } finally {
+      submission.current = false;
+      setSubmitting(false);
     }
-  }, []);
+  }
 
-  const reset = useCallback(() => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-      eventSourceRef.current = null;
-    }
-    setState({
-      phase: 'input',
-      jobId: null,
-      stage: 'idle',
-      progress: 0,
-      message: '',
-      scenes: [],
-      currentScene: 0,
-      totalScenes: 0,
-      error: null,
-    });
-  }, []);
-
-  return { ...state, startPipeline, reset };
+  return {
+    draft: workspace.draft,
+    settings: workspace.settings,
+    jobs: workspace.jobs,
+    activeJob,
+    connectionMessage,
+    isSubmitting,
+    submitError,
+    clearSubmitError: () => setSubmitError(null),
+    setDraft,
+    setSettings,
+    generate,
+  };
 }

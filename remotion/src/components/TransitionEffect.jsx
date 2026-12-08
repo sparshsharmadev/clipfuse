@@ -7,7 +7,7 @@ export const TransitionEffect = ({ children, type = 'fadeIn', durationFrames = 1
   let style = {};
 
   if (type === 'fadeIn') {
-    const opacity = interpolate(frame, [0, durationFrames], [0, 1], {
+    const opacity = interpolate(frame, [0, Math.max(1, durationFrames - 1)], [0, 1], {
       extrapolateRight: 'clamp',
     });
     style = { opacity };
@@ -15,7 +15,7 @@ export const TransitionEffect = ({ children, type = 'fadeIn', durationFrames = 1
 
   if (type === 'fadeOut') {
     // Not commonly used, but available
-    const opacity = interpolate(frame, [0, durationFrames], [1, 0], {
+    const opacity = interpolate(frame, [0, Math.max(1, durationFrames - 1)], [1, 0], {
       extrapolateRight: 'clamp',
     });
     style = { opacity };

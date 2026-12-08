@@ -1,5 +1,6 @@
 import { EventEmitter } from 'events';
 import { v4 as uuidv4 } from 'uuid';
+import { DEFAULT_RENDER_SETTINGS } from '../../../shared/constants.js';
 
 class JobStore extends EventEmitter {
   constructor() {
@@ -8,11 +9,12 @@ class JobStore extends EventEmitter {
     this.setMaxListeners(100);
   }
 
-  createJob(prompt) {
+  createJob(prompt, settings = DEFAULT_RENDER_SETTINGS) {
     const id = uuidv4();
     const job = {
       id,
       prompt,
+      settings: { ...settings },
       status: 'queued',
       stage: 'idle',
       progress: 0,

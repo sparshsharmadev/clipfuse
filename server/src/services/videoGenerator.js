@@ -1,22 +1,20 @@
 import fs from 'fs';
 import path from 'path';
 import { withRetry } from '../utils/retry.js';
-
-const GPU_CONCURRENCY = 3;
+import { getServerProviders } from './providerConfig.js';
 
 /**
  * Make an authenticated request to the Wan2GP API.
  */
-async function apiRequest(endpoint, options = {}) {
-  const API_URL = process.env.WAN2GP_API_URL || 'http://69.197.178.2:8000';
-  const API_KEY = process.env.WAN2GP_API_KEY;
-  const url = `${API_URL}${endpoint}`;
-  const headers = { 'X-API-Key': API_KEY, ...options.headers };
-  const response = await fetch(url, { ...options, headers });
+export async function requestWan2gp(endpoint, options = {}, timeoutMs = 20_000, provider = getServerProviders().wan2gp) {
+  if (!provider.url) throw new Error('A Wan2GP endpoint is required');
+  const url = `${provider.url}${endpoint}`;
+  const headers = { ...options.headers };
+  if (provider.apiKey) headers['X-API-Key'] = provider.apiKey;
+  const response = await fetch(url, { ...options, headers, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
   
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`Wan2GP API error (${response.status}) on ${endpoint}: ${text}`);
+    throw new Error(`Wan2GP API error (${response.status}) on ${endpoint}`);
   }
   
   return response;
@@ -25,22 +23,21 @@ async function apiRequest(endpoint, options = {}) {
 /**
  * Submit a video generation job to Wan2GP.
  */
-async function submitJob(prompt, resolution = '1280x720') {
-  const MODEL = process.env.WAN2GP_MODEL || 'ltx23_distilled_q6';
+async function submitJob(prompt, provider) {
   const body = {
     prompt,
-    resolution,
-    model: MODEL,
+    resolution: '1280x720',
+    model: provider.model,
     video_length: 193, // ~8 seconds at 24fps
     seed: -1,
     steps: -1,
   };
 
-  const response = await apiRequest('/generate', {
+  const response = await requestWan2gp('/generate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  });
+  }, 20_000, provider);
 
   return response.json();
 }
@@ -49,14 +46,14 @@ async function submitJob(prompt, resolution = '1280x720') {
  * Poll a job until completion or failure.
  * Includes internal retries for status checks to avoid failing on transient network issues.
  */
-async function pollStatus(jobId, onProgress) {
+async function pollStatus(jobId, onProgress, provider) {
   const MAX_WAIT = 15 * 60 * 1000; // 15 min
   const POLL_INTERVAL = 3000;
   const startTime = Date.now();
 
   while (Date.now() - startTime < MAX_WAIT) {
     try {
-      const response = await apiRequest(`/status/${jobId}`);
+      const response = await requestWan2gp(`/status/${encodeURIComponent(jobId)}`, {}, 20_000, provider);
       const status = await response.json();
 
       if (onProgress) onProgress(status);
@@ -64,7 +61,7 @@ async function pollStatus(jobId, onProgress) {
       if (status.status === 'completed') return status;
 
       if (status.status === 'error' || status.status === 'failed') {
-        throw new Error(`Video generation failed: ${status.error || 'Unknown error'}`);
+        throw new Error('Video generation failed on Wan2GP');
       }
     } catch (err) {
       // If it's a "Video generation failed" error from the API, we should actually stop and throw
@@ -83,8 +80,8 @@ async function pollStatus(jobId, onProgress) {
 /**
  * Download a completed clip to disk.
  */
-async function downloadClip(jobId, outputPath) {
-  const response = await apiRequest(`/download/${jobId}`);
+async function downloadClip(jobId, outputPath, provider) {
+  const response = await requestWan2gp(`/download/${encodeURIComponent(jobId)}`, {}, 120_000, provider);
   const buffer = Buffer.from(await response.arrayBuffer());
 
   const dir = path.dirname(outputPath);
@@ -98,67 +95,61 @@ async function downloadClip(jobId, outputPath) {
 /**
  * Generate a single video clip for a scene description.
  */
-export async function generateClip(scene, outputDir, onProgress) {
+export async function generateClip(scene, outputDir, onProgress, provider = getServerProviders().wan2gp) {
   const num = String(scene.sceneNumber).padStart(2, '0');
   const clipPath = path.join(outputDir, `scene_${num}_raw.mp4`);
 
-  return withRetry(async (attempt) => {
-    console.log(`🎬 Generating scene ${scene.sceneNumber} (attempt ${attempt})...`);
+  const prompt = [
+    scene.continuity && `Continuity: ${scene.continuity}`,
+    scene.description,
+    scene.visualStyle && `Visual style: ${scene.visualStyle}`,
+    scene.cameraMovement && `Camera: ${scene.cameraMovement}`,
+    scene.audioDirection && `Sound: ${scene.audioDirection}`,
+    'A single continuous shot. Leave titles and captions for post-production.',
+  ].filter(Boolean).join('\n');
 
-    const prompt = [
-      scene.description,
-      `Style: ${scene.visualStyle}`,
-      `Camera: ${scene.cameraMovement}`,
-      'Cinematic quality, professional video, 4K detail',
-    ].join('. ');
+  // A timed-out submission may already be running. Retry only when we have a job ID.
+  const job = await submitJob(prompt, provider);
+  if (typeof job?.job_id !== 'string' || !job.job_id.trim()) {
+    throw new Error('Wan2GP accepted the request without returning a job ID');
+  }
 
-    const job = await submitJob(prompt);
-    console.log(`   → Job ${job.job_id} queued (position: ${job.queue_position})`);
+  await pollStatus(job.job_id, (status) => {
+    if (onProgress) onProgress({ sceneNumber: scene.sceneNumber, status: status.status });
+  }, provider);
 
-    await pollStatus(job.job_id, (status) => {
-      if (onProgress) onProgress({ sceneNumber: scene.sceneNumber, jobId: job.job_id, status: status.status });
-    });
-
-    await downloadClip(job.job_id, clipPath);
-    return clipPath;
-  }, { maxAttempts: 3, label: `Scene ${scene.sceneNumber} generation` });
+  return withRetry(() => downloadClip(job.job_id, clipPath, provider), {
+    label: `Scene ${scene.sceneNumber} download`,
+  });
 }
 
 /**
- * Generate clips for all scenes with GPU-parallel batching.
+ * Generate clips in batches sized for the configured GPU endpoint.
  */
-export async function generateAllClips(scenes, outputDir, onProgress) {
+export async function generateAllClips(scenes, outputDir, onProgress, provider = getServerProviders().wan2gp) {
   if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir, { recursive: true });
 
   const clipPaths = [];
+  const configured = Number(process.env.WAN2GP_CONCURRENCY);
+  const concurrency = Number.isInteger(configured) && configured > 0 ? configured : 1;
+  let completedScenes = 0;
 
-  // Process in batches of GPU_CONCURRENCY (3 GPUs)
-  for (let i = 0; i < scenes.length; i += GPU_CONCURRENCY) {
-    const batch = scenes.slice(i, i + GPU_CONCURRENCY);
-    console.log(`\n🔄 Batch ${Math.floor(i / GPU_CONCURRENCY) + 1}: scenes ${i + 1}-${Math.min(i + GPU_CONCURRENCY, scenes.length)}`);
-
-    const batchResults = await Promise.all(
-      batch.map((scene) =>
-        generateClip(scene, outputDir, (progress) => {
-          if (onProgress) {
-            onProgress({
-              ...progress,
-              completedScenes: clipPaths.length,
-              totalScenes: scenes.length,
-            });
-          }
-        })
-      )
-    );
-
-    clipPaths.push(...batchResults);
-
-    if (onProgress) {
-      onProgress({
-        completedScenes: clipPaths.length,
-        totalScenes: scenes.length,
-        status: clipPaths.length === scenes.length ? 'all_complete' : 'batch_complete',
+  for (let i = 0; i < scenes.length; i += concurrency) {
+    const batch = scenes.slice(i, i + concurrency);
+    const results = await Promise.allSettled(batch.map(async (scene) => {
+      const clipPath = await generateClip(scene, outputDir, (progress) => {
+        onProgress?.({ ...progress, completedScenes });
+      }, provider);
+      completedScenes += 1;
+      onProgress?.({
+        completedScenes,
+        status: completedScenes === scenes.length ? 'all_complete' : 'scene_complete',
       });
+      return clipPath;
+    }));
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+      clipPaths.push(result.value);
     }
   }
 

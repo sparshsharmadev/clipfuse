@@ -1,26 +1,36 @@
 import path from 'path';
+import { rename, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'url';
 import { jobStore } from '../utils/jobStore.js';
 import { decomposePrompt } from '../services/sceneDecomposer.js';
+import { getServerProviders } from '../services/providerConfig.js';
 import { generateAllClips } from '../services/videoGenerator.js';
 import { processAllClips } from '../services/clipProcessor.js';
 import { composeVideo } from '../services/videoComposer.js';
+import { DEFAULT_RENDER_SETTINGS, getRenderOutput } from '../../../shared/constants.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUTPUT_BASE = path.resolve(__dirname, '../../output');
+
+export function getRenderedVideoPath(jobId) {
+  return path.join(OUTPUT_BASE, jobId, 'final.mp4');
+}
 
 /**
  * Run the full pipeline for a given job.
  * Updates job state at each stage so SSE clients receive live progress.
  */
-export async function runPipeline(jobId) {
+export async function runPipeline(jobId, providers = getServerProviders()) {
   const job = jobStore.getJob(jobId);
   if (!job) throw new Error(`Job ${jobId} not found`);
 
   const jobDir = path.join(OUTPUT_BASE, jobId);
   const rawDir = path.join(jobDir, 'raw');
   const processedDir = path.join(jobDir, 'processed');
-  const finalPath = path.join(jobDir, 'final.mp4');
+  const stagedPath = path.join(jobDir, 'rendering.mp4');
+  const finalPath = getRenderedVideoPath(jobId);
+  const settings = job.settings ?? DEFAULT_RENDER_SETTINGS;
+  const output = getRenderOutput(settings);
 
   try {
     // ── Stage 1: Scene Decomposition ──
@@ -31,7 +41,7 @@ export async function runPipeline(jobId) {
       message: 'Analyzing your prompt and writing scene descriptions...',
     });
 
-    const scenes = await decomposePrompt(job.prompt, 4);
+    const scenes = await decomposePrompt(job.prompt, output.sceneCount, settings.aspectRatio, providers.gemini);
 
     jobStore.updateJob(jobId, {
       scenes,
@@ -44,7 +54,7 @@ export async function runPipeline(jobId) {
     jobStore.updateJob(jobId, {
       stage: 'generating_clips',
       progress: 0,
-      message: `Generating ${scenes.length} video clips across 3 GPUs...`,
+      message: `Generating ${scenes.length} video clips...`,
     });
 
     const rawClipPaths = await generateAllClips(scenes, rawDir, (progress) => {
@@ -54,9 +64,9 @@ export async function runPipeline(jobId) {
         currentScene: progress.sceneNumber || progress.completedScenes || 0,
         message: progress.status === 'all_complete'
           ? `All ${scenes.length} clips generated!`
-          : `Generating clip ${progress.completedScenes || 0 + 1} of ${scenes.length}...`,
+          : `${progress.completedScenes ?? 0} of ${scenes.length} clips generated`,
       });
-    });
+    }, providers.wan2gp);
 
     // ── Stage 3: FFmpeg Processing ──
     jobStore.updateJob(jobId, {
@@ -71,23 +81,24 @@ export async function runPipeline(jobId) {
         progress: pct,
         message: `Processing clip ${progress.processed} of ${progress.total}...`,
       });
-    });
+    }, { ...output, fit: settings.aspectRatio === '16:9' ? 'contain' : 'cover' });
 
     // ── Stage 4: Remotion Composition ──
     jobStore.updateJob(jobId, {
       stage: 'composing',
       progress: 0,
-      message: 'Stitching clips with transitions and text overlays...',
+      message: 'Assembling the final video...',
     });
 
-    await composeVideo(processedPaths, scenes, finalPath, (progress) => {
+    await composeVideo(processedPaths, scenes, stagedPath, (progress) => {
       jobStore.updateJob(jobId, {
         progress: progress.progress,
         message: progress.phase === 'bundling'
           ? `Preparing composition engine... ${progress.progress}%`
           : `Rendering final video... ${progress.progress}%`,
       });
-    });
+    }, output);
+    await rename(stagedPath, finalPath);
 
     // ── Complete ──
     jobStore.updateJob(jobId, {
@@ -105,8 +116,11 @@ export async function runPipeline(jobId) {
     jobStore.updateJob(jobId, {
       status: 'failed',
       stage: 'error',
-      error: error.message,
-      message: `Pipeline failed: ${error.message}`,
+      error: 'Video generation failed. Your prompt is ready to edit or try again.',
+    });
+  } finally {
+    await rm(stagedPath, { force: true }).catch((error) => {
+      console.warn('Could not remove staging video:', error.message);
     });
   }
 }

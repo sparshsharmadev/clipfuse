@@ -2,6 +2,7 @@ import ffmpeg from 'fluent-ffmpeg';
 import ffmpegStatic from 'ffmpeg-static';
 import fs from 'fs';
 import path from 'path';
+import { LIMITS } from '../../../shared/constants.js';
 
 // Point fluent-ffmpeg to the static binary
 ffmpeg.setFfmpegPath(ffmpegStatic);
@@ -9,7 +10,13 @@ ffmpeg.setFfmpegPath(ffmpegStatic);
 /**
  * Process a single raw clip: re-encode, normalize resolution, trim to target duration.
  */
-export function processClip(inputPath, outputPath, { duration = 8, width = 1280, height = 720 } = {}) {
+export function processClip(inputPath, outputPath, {
+  duration = LIMITS.CLIP_DURATION_SECONDS,
+  width = 1280,
+  height = 720,
+  fit = 'contain',
+  clipAudio = true,
+} = {}) {
   return new Promise((resolve, reject) => {
     const dir = path.dirname(outputPath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -22,16 +29,28 @@ export function processClip(inputPath, outputPath, { duration = 8, width = 1280,
       return reject(new Error(`Input file is empty: ${inputPath}`));
     }
 
+    const resizeFilter = fit === 'cover'
+      ? `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1`
+      : `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1`;
+    const videoFilter = `${resizeFilter},fps=${LIMITS.FPS},tpad=stop_mode=clone:stop_duration=${duration}`;
+    const audioOptions = clipAudio ? [
+      '-map 0:a:0?',
+      '-c:a aac',
+      '-ac 2',
+      '-b:a 160k',
+      '-af aresample=48000:async=1:first_pts=0,apad',
+    ] : ['-an'];
+
     ffmpeg(inputPath)
       .outputOptions([
+        '-map 0:V:0',
         '-c:v libx264',
         '-preset fast',
         '-crf 23',
         '-pix_fmt yuv420p',
         `-t ${duration}`,
-        `-vf scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black`,
-        '-r 30',           // Normalize to 30fps for Remotion
-        '-an',             // Strip audio (we'll handle audio in Remotion if needed)
+        `-vf ${videoFilter}`,
+        ...audioOptions,
         '-movflags +faststart',
       ])
       .output(outputPath)
@@ -53,7 +72,7 @@ export function processClip(inputPath, outputPath, { duration = 8, width = 1280,
 /**
  * Process all raw clips in parallel (limited concurrency).
  */
-export async function processAllClips(rawClipPaths, processedDir, onProgress) {
+export async function processAllClips(rawClipPaths, processedDir, onProgress, options) {
   if (!fs.existsSync(processedDir)) fs.mkdirSync(processedDir, { recursive: true });
 
   const processedPaths = [];
@@ -66,7 +85,7 @@ export async function processAllClips(rawClipPaths, processedDir, onProgress) {
       batch.map((rawPath, batchIdx) => {
         const num = String(i + batchIdx + 1).padStart(2, '0');
         const outPath = path.join(processedDir, `scene_${num}.mp4`);
-        return processClip(rawPath, outPath);
+        return processClip(rawPath, outPath, options);
       })
     );
 

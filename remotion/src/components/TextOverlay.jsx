@@ -51,6 +51,9 @@ export const TextOverlay = ({ text, startFrame = 0, durationFrames = 180 }) => {
           padding: '16px 40px',
           borderRadius: 12,
           border: '1px solid rgba(255, 255, 255, 0.15)',
+          maxWidth: '90%',
+          textAlign: 'center',
+          overflowWrap: 'anywhere',
         }}
       >
         <span
